@@ -155,6 +155,7 @@ import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Tv
+import androidx.compose.material.icons.filled.Checkroom
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -2427,6 +2428,10 @@ fun RoomScreen(onHotspot: (Screen) -> Unit, onShuffle: () -> Unit, phase: DayPha
         hintVisible = false
     }
     var tappedLabel by remember { mutableStateOf<String?>(null) }
+    var laundryOpen by remember { mutableStateOf(false) }
+    var laundryCollected by remember { mutableStateOf<Set<Int>>(emptySet()) }
+    var laundryOffsets by remember { mutableStateOf<Map<Int, Offset>>(emptyMap()) }
+    var laundryRound by remember { mutableStateOf(0) }
     var zoomOrigin by remember { mutableStateOf(TransformOrigin.Center) }
     val roomZoom = remember { Animatable(1f) }
     val scope = rememberCoroutineScope()
@@ -2857,6 +2862,54 @@ fun RoomScreen(onHotspot: (Screen) -> Unit, onShuffle: () -> Unit, phase: DayPha
             )
         }
         }
+
+        if (!dimmed) {
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(start = 116.dp, top = 12.dp)
+                .alpha(if (doorsOpen) 1f else 0f)
+                .combinedClickable(onClick = { laundryOpen = true }),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Box(
+                Modifier
+                    .size(38.dp)
+                    .shadow(4.dp, CircleShape)
+                    .clip(CircleShape)
+                    .background(if (musicCrop != null) Color.Transparent else Color(0xCC10131A))
+                    .border(1.8.dp, RoomYellow, CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                if (musicCrop != null) {
+                    Image(
+                        bitmap = musicCrop.asImageBitmap(),
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    Box(Modifier.fillMaxSize().background(Color(0x59000000)))
+                }
+                Icon(
+                    Icons.Filled.Checkroom,
+                    "Laundry hamper game",
+                    tint = RoomYellow,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Spacer(Modifier.height(2.dp))
+            Text(
+                "Laundry",
+                color = Color.White,
+                fontSize = if (tallMode) 12.5.sp else 11.5.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(Color(0x8810131A))
+                    .padding(horizontal = if (tallMode) 6.dp else 5.dp, vertical = if (tallMode) 1.dp else 0.dp)
+            )
+        }
+        }
         if (!dimmed) {
         Column(
             modifier = Modifier
@@ -2915,6 +2968,239 @@ fun RoomScreen(onHotspot: (Screen) -> Unit, onShuffle: () -> Unit, phase: DayPha
             )
         }
         }
+
+        if (laundryOpen && !dimmed) {
+            LaundryOverlay(
+                collected = laundryCollected,
+                offsets = laundryOffsets,
+                round = laundryRound,
+                onOffsets = { laundryOffsets = it },
+                onCollected = { laundryCollected = it },
+                onScatterAgain = { laundryRound++; laundryCollected = emptySet(); laundryOffsets = emptyMap() },
+                onClose = { laundryOpen = false }
+            )
+        }
+
+// ---------- Laundry hamper game (May, 2026-12-13) ----------
+// Miscellaneous clothes scattered over the room; drag each piece
+// into the hamper. Pure play, no score kept anywhere.
+data class LaundryPiece(val id: Int, val label: String, val kind: Int, val color: Color, val fx: Float, val fy: Float)
+
+val LaundryPieces = listOf(
+    LaundryPiece(0, "Red shirt", 0, Color(0xFFE53935), 0.10f, 0.22f),
+    LaundryPiece(1, "Blue pants", 1, Color(0xFF2979FF), 0.34f, 0.16f),
+    LaundryPiece(2, "Yellow sock", 2, Color(0xFFFFC93C), 0.58f, 0.24f),
+    LaundryPiece(3, "Green hat", 3, Color(0xFF00C853), 0.80f, 0.15f),
+    LaundryPiece(4, "Pink dress", 4, Color(0xFFFF6EC7), 0.16f, 0.48f),
+    LaundryPiece(5, "Purple jacket", 5, Color(0xFF7C4DFF), 0.42f, 0.42f),
+    LaundryPiece(6, "Orange shorts", 6, Color(0xFFF26D21), 0.64f, 0.50f),
+    LaundryPiece(7, "Teal scarf", 7, Color(0xFF57C4C7), 0.28f, 0.70f)
+)
+
+@Composable
+fun LaundryOverlay(
+    collected: Set<Int>,
+    offsets: Map<Int, Offset>,
+    round: Int,
+    onOffsets: (Map<Int, Offset>) -> Unit,
+    onCollected: (Set<Int>) -> Unit,
+    onScatterAgain: () -> Unit,
+    onClose: () -> Unit
+) {
+    BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f))) {
+        val density = LocalDensity.current
+        val wPx = with(density) { maxWidth.toPx() }
+        val hPx = with(density) { maxHeight.toPx() }
+        val itemPx = with(density) { 88.dp.toPx() }
+        val hamperLeft = wPx * 0.64f
+        val hamperTop = hPx * 0.68f
+        val hamperRight = wPx * 0.96f
+        val hamperBottom = hPx * 0.95f
+        var dragging by remember(round) { mutableStateOf<Int?>(null) }
+
+        // Header: title, count, close.
+        Row(
+            Modifier.align(Alignment.TopCenter).padding(top = 64.dp)
+                .clip(RoundedCornerShape(16.dp)).background(Color(0xE610131A))
+                .border(1.5.dp, RoomYellow, RoundedCornerShape(16.dp))
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                if (collected.size >= LaundryPieces.size) "All in the hamper!" else "Drag the clothes into the hamper",
+                color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold
+            )
+            Spacer(Modifier.width(12.dp))
+            Text("${collected.size} / ${LaundryPieces.size}", color = RoomYellow, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.width(12.dp))
+            Icon(Icons.Filled.Close, "Close laundry", tint = Color.White,
+                modifier = Modifier.size(24.dp).clickable { onClose() })
+        }
+        if (collected.size >= LaundryPieces.size) {
+            Text(
+                "Scatter them again",
+                color = Color(0xFF10131A), fontSize = 15.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 118.dp)
+                    .clip(RoundedCornerShape(14.dp)).background(RoomYellow)
+                    .clickable { onScatterAgain() }
+                    .padding(horizontal = 18.dp, vertical = 9.dp)
+            )
+        }
+
+        // The hamper, bottom right.
+        Box(
+            Modifier.offset { IntOffset(hamperLeft.roundToInt(), hamperTop.roundToInt()) }
+                .size(with(density) { (hamperRight - hamperLeft).toDp() }, with(density) { (hamperBottom - hamperTop).toDp() })
+        ) {
+            Canvas(Modifier.fillMaxSize()) {
+                val w = size.width; val h = size.height
+                // Clothes pile peeking over the rim, grows as pieces land.
+                val pileColors = listOf(Color(0xFFE53935), Color(0xFF2979FF), Color(0xFFFFC93C), Color(0xFFFF6EC7))
+                for (i in 0 until minOf(collected.size, 8)) {
+                    drawCircle(pileColors[i % pileColors.size], radius = w * 0.11f,
+                        center = Offset(w * (0.22f + 0.09f * i), h * 0.10f))
+                }
+                // Basket body.
+                val basket = Path().apply {
+                    moveTo(w * 0.04f, h * 0.16f); lineTo(w * 0.96f, h * 0.16f)
+                    lineTo(w * 0.86f, h * 0.97f); lineTo(w * 0.14f, h * 0.97f); close()
+                }
+                drawPath(basket, Color(0xFF8D6E63))
+                drawPath(basket, Color(0xFF10131A), style = Stroke(width = 5f))
+                // Weave lines.
+                for (i in 1..4) {
+                    val y = h * (0.16f + 0.17f * i)
+                    drawLine(Color(0xFF6D4C41), Offset(w * 0.07f, y), Offset(w * 0.93f, y), strokeWidth = 4f)
+                }
+                for (i in 1..5) {
+                    val x = w * (0.14f + 0.14f * i)
+                    drawLine(Color(0xFF6D4C41), Offset(x, h * 0.18f), Offset(x, h * 0.95f), strokeWidth = 4f)
+                }
+                // Rim.
+                drawRoundRect(Color(0xFFA1887F), topLeft = Offset(0f, h * 0.10f),
+                    size = ComposeSize(w, h * 0.11f), cornerRadius = CornerRadius(18f, 18f))
+                drawRoundRect(Color(0xFF10131A), topLeft = Offset(0f, h * 0.10f),
+                    size = ComposeSize(w, h * 0.11f), cornerRadius = CornerRadius(18f, 18f), style = Stroke(width = 5f))
+            }
+            Text("Hamper", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp)
+                    .clip(RoundedCornerShape(6.dp)).background(Color(0x8810131A))
+                    .padding(horizontal = 8.dp, vertical = 2.dp))
+        }
+
+        // Scattered clothes.
+        LaundryPieces.forEach { piece ->
+            if (piece.id !in collected) {
+                val baseX = wPx * piece.fx
+                val baseY = hPx * piece.fy
+                val off = offsets[piece.id] ?: Offset.Zero
+                Box(
+                    Modifier
+                        .offset { IntOffset((baseX + off.x).roundToInt(), (baseY + off.y).roundToInt()) }
+                        .size(88.dp)
+                        .scale(if (dragging == piece.id) 1.12f else 1f)
+                        .pointerInput(piece.id, round) {
+                            detectDragGestures(
+                                onDragStart = { dragging = piece.id },
+                                onDragEnd = {
+                                    dragging = null
+                                    val cur = offsets[piece.id] ?: Offset.Zero
+                                    val cx = baseX + cur.x + itemPx / 2f
+                                    val cy = baseY + cur.y + itemPx / 2f
+                                    if (cx in (hamperLeft - 30f)..(hamperRight + 30f) &&
+                                        cy in (hamperTop - 40f)..(hamperBottom + 30f)) {
+                                        onCollected(collected + piece.id)
+                                    }
+                                },
+                                onDragCancel = { dragging = null },
+                                onDrag = { change, drag ->
+                                    change.consume()
+                                    val cur = offsets[piece.id] ?: Offset.Zero
+                                    onOffsets(offsets + (piece.id to (cur + drag)))
+                                }
+                            )
+                        }
+                ) {
+                    Canvas(Modifier.fillMaxSize()) { drawLaundryPiece(piece.kind, piece.color) }
+                }
+            }
+        }
+    }
+}
+
+fun DrawScope.drawLaundryPiece(kind: Int, color: Color) {
+    val w = size.width; val h = size.height
+    val ink = Color(0xFF10131A)
+    fun shape(path: Path) {
+        drawPath(path, color)
+        drawPath(path, ink, style = Stroke(width = 5f, join = StrokeJoin.Round))
+    }
+    when (kind) {
+        0 -> { // shirt
+            shape(Path().apply {
+                moveTo(w*0.36f,h*0.14f); lineTo(w*0.16f,h*0.24f); lineTo(w*0.06f,h*0.46f); lineTo(w*0.24f,h*0.52f)
+                lineTo(w*0.24f,h*0.88f); lineTo(w*0.76f,h*0.88f); lineTo(w*0.76f,h*0.52f); lineTo(w*0.94f,h*0.46f)
+                lineTo(w*0.84f,h*0.24f); lineTo(w*0.64f,h*0.14f)
+                quadraticBezierTo(w*0.50f,h*0.30f,w*0.36f,h*0.14f); close()
+            })
+        }
+        1 -> { // pants
+            shape(Path().apply {
+                moveTo(w*0.26f,h*0.08f); lineTo(w*0.74f,h*0.08f); lineTo(w*0.80f,h*0.92f); lineTo(w*0.56f,h*0.92f)
+                lineTo(w*0.50f,h*0.42f); lineTo(w*0.44f,h*0.92f); lineTo(w*0.20f,h*0.92f); close()
+            })
+            drawLine(ink, Offset(w*0.26f,h*0.22f), Offset(w*0.74f,h*0.22f), strokeWidth = 4f)
+        }
+        2 -> { // sock
+            shape(Path().apply {
+                moveTo(w*0.34f,h*0.08f); lineTo(w*0.66f,h*0.08f); lineTo(w*0.66f,h*0.52f)
+                quadraticBezierTo(w*0.92f,h*0.66f,w*0.86f,h*0.84f)
+                quadraticBezierTo(w*0.80f,h*0.98f,w*0.58f,h*0.94f)
+                lineTo(w*0.34f,h*0.80f); close()
+            })
+            drawLine(Color.White, Offset(w*0.34f,h*0.22f), Offset(w*0.66f,h*0.22f), strokeWidth = 6f)
+        }
+        3 -> { // hat
+            shape(Path().apply {
+                moveTo(w*0.24f,h*0.62f)
+                quadraticBezierTo(w*0.28f,h*0.18f,w*0.50f,h*0.16f)
+                quadraticBezierTo(w*0.72f,h*0.18f,w*0.76f,h*0.62f); close()
+            })
+            drawRoundRect(color, topLeft = Offset(w*0.06f,h*0.60f), size = ComposeSize(w*0.88f,h*0.16f), cornerRadius = CornerRadius(20f,20f))
+            drawRoundRect(ink, topLeft = Offset(w*0.06f,h*0.60f), size = ComposeSize(w*0.88f,h*0.16f), cornerRadius = CornerRadius(20f,20f), style = Stroke(width = 5f))
+        }
+        4 -> { // dress
+            shape(Path().apply {
+                moveTo(w*0.38f,h*0.08f); lineTo(w*0.62f,h*0.08f); lineTo(w*0.58f,h*0.38f)
+                lineTo(w*0.86f,h*0.90f); lineTo(w*0.14f,h*0.90f); lineTo(w*0.42f,h*0.38f); close()
+            })
+            drawLine(Color.White, Offset(w*0.40f,h*0.40f), Offset(w*0.60f,h*0.40f), strokeWidth = 6f)
+        }
+        5 -> { // jacket
+            shape(Path().apply {
+                moveTo(w*0.34f,h*0.12f); lineTo(w*0.14f,h*0.22f); lineTo(w*0.08f,h*0.78f); lineTo(w*0.24f,h*0.80f)
+                lineTo(w*0.24f,h*0.90f); lineTo(w*0.76f,h*0.90f); lineTo(w*0.76f,h*0.80f); lineTo(w*0.92f,h*0.78f)
+                lineTo(w*0.86f,h*0.22f); lineTo(w*0.66f,h*0.12f); lineTo(w*0.50f,h*0.30f); close()
+            })
+            drawLine(ink, Offset(w*0.50f,h*0.30f), Offset(w*0.50f,h*0.90f), strokeWidth = 4f)
+        }
+        6 -> { // shorts
+            shape(Path().apply {
+                moveTo(w*0.18f,h*0.18f); lineTo(w*0.82f,h*0.18f); lineTo(w*0.88f,h*0.72f); lineTo(w*0.56f,h*0.72f)
+                lineTo(w*0.50f,h*0.46f); lineTo(w*0.44f,h*0.72f); lineTo(w*0.12f,h*0.72f); close()
+            })
+            drawLine(ink, Offset(w*0.18f,h*0.34f), Offset(w*0.82f,h*0.34f), strokeWidth = 4f)
+        }
+        else -> { // scarf
+            shape(Path().apply {
+                moveTo(w*0.30f,h*0.10f); lineTo(w*0.58f,h*0.10f); lineTo(w*0.58f,h*0.70f)
+                lineTo(w*0.86f,h*0.70f); lineTo(w*0.86f,h*0.92f); lineTo(w*0.30f,h*0.92f); close()
+            })
+            drawLine(Color.White, Offset(w*0.30f,h*0.80f), Offset(w*0.86f,h*0.80f), strokeWidth = 6f)
+        }
+    }
+}
+
     }
 }
 
