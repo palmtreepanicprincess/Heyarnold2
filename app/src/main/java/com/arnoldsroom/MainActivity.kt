@@ -180,6 +180,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -3019,6 +3020,14 @@ fun LaundryOverlay(
         val hamperRight = wPx * 0.96f
         val hamperBottom = hPx * 0.95f
         var dragging by remember(round) { mutableStateOf<Int?>(null) }
+        // Drag fix (May, 2026-12-13): the gesture handler below is
+        // keyed by piece id, so it kept the offsets map from when
+        // it was first created and every move snapped the piece
+        // back. These always point at the latest values.
+        val latestOffsets by rememberUpdatedState(offsets)
+        val latestCollected by rememberUpdatedState(collected)
+        val latestOnOffsets by rememberUpdatedState(onOffsets)
+        val latestOnCollected by rememberUpdatedState(onCollected)
 
         // Header: title, count, close.
         Row(
@@ -3106,19 +3115,19 @@ fun LaundryOverlay(
                                 onDragStart = { dragging = piece.id },
                                 onDragEnd = {
                                     dragging = null
-                                    val cur = offsets[piece.id] ?: Offset.Zero
+                                    val cur = latestOffsets[piece.id] ?: Offset.Zero
                                     val cx = baseX + cur.x + itemPx / 2f
                                     val cy = baseY + cur.y + itemPx / 2f
                                     if (cx in (hamperLeft - 30f)..(hamperRight + 30f) &&
                                         cy in (hamperTop - 40f)..(hamperBottom + 30f)) {
-                                        onCollected(collected + piece.id)
+                                        latestOnCollected(latestCollected + piece.id)
                                     }
                                 },
                                 onDragCancel = { dragging = null },
                                 onDrag = { change, drag ->
                                     change.consume()
-                                    val cur = offsets[piece.id] ?: Offset.Zero
-                                    onOffsets(offsets + (piece.id to (cur + drag)))
+                                    val cur = latestOffsets[piece.id] ?: Offset.Zero
+                                    latestOnOffsets(latestOffsets + (piece.id to (cur + drag)))
                                 }
                             )
                         }
