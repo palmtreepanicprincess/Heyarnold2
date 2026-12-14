@@ -3014,7 +3014,7 @@ fun LaundryOverlay(
         val density = LocalDensity.current
         val wPx = with(density) { maxWidth.toPx() }
         val hPx = with(density) { maxHeight.toPx() }
-        val itemPx = with(density) { 88.dp.toPx() }
+        val itemPx = with(density) { 68.dp.toPx() }
         val hamperLeft = wPx * 0.64f
         val hamperTop = hPx * 0.68f
         val hamperRight = wPx * 0.96f
@@ -3108,7 +3108,7 @@ fun LaundryOverlay(
                 Box(
                     Modifier
                         .offset { IntOffset((baseX + off.x).roundToInt(), (baseY + off.y).roundToInt()) }
-                        .size(88.dp)
+                        .size(68.dp)
                         .scale(if (dragging == piece.id) 1.12f else 1f)
                         .pointerInput(piece.id, round) {
                             detectDragGestures(
