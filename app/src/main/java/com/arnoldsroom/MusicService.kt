@@ -104,9 +104,80 @@ class MusicService : Service() {
 
     private fun prefs() = getSharedPreferences("arnolds_room", Context.MODE_PRIVATE)
 
+    // Freeze fix (May, 2026-12-13): leave the app with a song
+    // paused for a while and Android may kill this service (and
+    // its ExoPlayer) while the screen still shows the song. The
+    // old toggle then talked to a null player and did nothing,
+    // so she had to go back and re-pick the song. Now the queue,
+    // index and position are kept in prefs, and any play / next /
+    // previous / seek rebuilds the player from them on the spot.
+    // (Picking a song fresh still starts it from the beginning;
+    // this memory is only for resurrecting a killed player.)
     private fun savePos() {
-        // No position memory for songs anymore (her call, 2026-11-10):
-        // picking a song starts it from the beginning.
+        try {
+            val q = MusicState.queue
+            if (q.isEmpty()) return
+            val encoded = q.joinToString("\u001e") { song ->
+                listOf(song.id.toString(), song.title, song.artist, song.album,
+                    song.durationMs.toString(), song.track.toString(), song.uri,
+                    song.albumArtist, song.year.toString()).joinToString("\u001f")
+            }
+            prefs().edit()
+                .putString("music_queue", encoded)
+                .putInt("music_index", MusicState.index)
+                .putLong("music_pos", MusicState.positionMs)
+                .apply()
+        } catch (e: Exception) { }
+    }
+
+    private fun restoreQueueFromPrefs(): Boolean {
+        if (MusicState.queue.isNotEmpty()) return true
+        return try {
+            val encoded = prefs().getString("music_queue", null) ?: return false
+            val songs = encoded.split("\u001e").mapNotNull { rec ->
+                val f = rec.split("\u001f")
+                if (f.size < 9) null else SongItem(
+                    id = f[0].toLongOrNull() ?: 0L, title = f[1], artist = f[2], album = f[3],
+                    durationMs = f[4].toLongOrNull() ?: 0L, track = f[5].toIntOrNull() ?: 0,
+                    uri = f[6], albumArtist = f[7], year = f[8].toIntOrNull() ?: 0
+                )
+            }
+            if (songs.isEmpty()) return false
+            MusicState.queue = songs
+            MusicState.index = prefs().getInt("music_index", 0).coerceIn(0, songs.size - 1)
+            MusicState.positionMs = prefs().getLong("music_pos", 0L)
+            MusicState.durationMs = songs[MusicState.index].durationMs
+            MusicState.hasMedia = true
+            true
+        } catch (e: Exception) { false }
+    }
+
+    // Returns a live, prepared player, rebuilding it from the
+    // queue if Android killed the old one while paused.
+    private fun ensureRestored(index: Int = MusicState.index, pos: Long = MusicState.positionMs): ExoPlayer? {
+        val existing = player
+        if (existing != null && existing.mediaItemCount > 0 &&
+            existing.playbackState != Player.STATE_IDLE) return existing
+        if (!restoreQueueFromPrefs()) return existing
+        val q = MusicState.queue
+        val idx = index.coerceIn(0, q.size - 1)
+        val p = ensurePlayer()
+        p.setMediaItems(q.map { MediaItem.fromUri(it.uri) }, idx, pos.coerceAtLeast(0L))
+        p.shuffleModeEnabled = MusicState.shuffle
+        p.repeatMode = when (MusicState.repeatMode) {
+            1 -> Player.REPEAT_MODE_ALL
+            2 -> Player.REPEAT_MODE_ONE
+            else -> Player.REPEAT_MODE_OFF
+        }
+        p.setPlaybackSpeed(MusicState.speed)
+        p.prepare()
+        MusicState.hasMedia = true
+        MusicState.index = idx
+        MusicState.durationMs = q[idx].durationMs
+        lastSongId = q[idx].id
+        handler.removeCallbacks(ticker)
+        handler.post(ticker)
+        return p
     }
 
     private val ticker = object : Runnable {
@@ -323,26 +394,37 @@ class MusicService : Service() {
                     lastSongId = q[idx].id
                     handler.removeCallbacks(ticker)
                     handler.post(ticker)
+                    savePos()
                     updateSessionState()
                     postNotification()
                 }
             }
             ACTION_TOGGLE -> {
                 val p = player
-                if (p != null) {
-                    if (p.isPlaying) p.pause() else p.play()
+                if (p != null && p.isPlaying) {
+                    p.pause(); savePos()
+                } else {
+                    // Paused, ended, or killed while she was away:
+                    // rebuild if needed and play from where it froze.
+                    val live = ensureRestored()
+                    if (live != null) {
+                        if (live.playbackState == Player.STATE_ENDED) live.seekTo(0)
+                        live.play()
+                        MusicState.wantsPlay = true
+                        updateSessionState(); postNotification()
+                    }
                 }
             }
-            ACTION_PAUSE -> player?.pause()
+            ACTION_PAUSE -> { player?.pause(); savePos() }
             ACTION_NEXT -> {
-                val p = player
+                val p = ensureRestored()
                 if (p != null) {
                     if (p.hasNextMediaItem()) p.seekToNextMediaItem()
                     p.play()
                 }
             }
             ACTION_PREV -> {
-                val p = player
+                val p = ensureRestored()
                 if (p != null) {
                     // Standard music-player manners: more than a few
                     // seconds in, "previous" restarts the song.
@@ -353,7 +435,11 @@ class MusicService : Service() {
                 }
             }
             ACTION_SEEK -> {
-                player?.seekTo(intent.getLongExtra(EXTRA_POS, 0L))
+                val target = intent.getLongExtra(EXTRA_POS, 0L)
+                val p = ensureRestored(pos = target)
+                p?.seekTo(target)
+                MusicState.positionMs = target
+                savePos()
             }
             ACTION_SET_SHUFFLE -> {
                 val on = intent.getBooleanExtra(EXTRA_BOOL, false)
@@ -426,9 +512,15 @@ class MusicService : Service() {
     }
 
     override fun onDestroy() {
+        savePos()
         handler.removeCallbacks(ticker)
         try { player?.release() } catch (e: Exception) { }
         player = null
+        // Keep MusicState's song/queue: the screen may still be
+        // showing it when she returns, and the next play tap
+        // rebuilds the player from the saved spot (2026-12-13).
+        MusicState.playing = false
+        MusicState.wantsPlay = false
         try { session?.release() } catch (e: Exception) { }
         session = null
         super.onDestroy()

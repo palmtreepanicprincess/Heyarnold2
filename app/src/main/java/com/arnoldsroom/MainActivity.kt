@@ -883,11 +883,10 @@ fun audioPermission(): String =
 fun musicAction(context: Context, action: String, build: Intent.() -> Unit = {}) {
     try {
         val intent = Intent(context, MusicService::class.java).setAction(action).apply(build)
-        if (action == MusicService.ACTION_PLAY_QUEUE) {
-            ContextCompat.startForegroundService(context, intent)
-        } else {
-            context.startService(intent)
-        }
+        // Always the foreground door (2026-12-13): if Android
+        // killed the paused service while she was away, a plain
+        // start can be refused and the play button looks frozen.
+        ContextCompat.startForegroundService(context, intent)
     } catch (e: Exception) { }
 }
 
@@ -2981,6 +2980,9 @@ fun RoomScreen(onHotspot: (Screen) -> Unit, onShuffle: () -> Unit, phase: DayPha
             )
         }
 
+    }
+}
+
 // ---------- Laundry hamper game (May, 2026-12-13) ----------
 // Miscellaneous clothes scattered over the room; drag each piece
 // into the hamper. Pure play, no score kept anywhere.
@@ -3201,8 +3203,6 @@ fun DrawScope.drawLaundryPiece(kind: Int, color: Color) {
     }
 }
 
-    }
-}
 
 // ---------- Shared bits ----------
 
