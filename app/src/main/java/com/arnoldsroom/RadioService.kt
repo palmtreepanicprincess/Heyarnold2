@@ -5,9 +5,14 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.os.Build
 import android.os.IBinder
@@ -16,6 +21,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 
 // Shared, process-wide view of the stream's state. The service writes
 // it; the app's UI reads it (Compose state, so the radio pop-up updates
@@ -23,6 +29,10 @@ import androidx.core.app.NotificationCompat
 object RadioState {
     var playing by mutableStateOf(false)
     var buffering by mutableStateOf(false)
+    // Set when Bluetooth/headphones disconnect stopped the
+    // stream, so the room ambience does not jump onto the
+    // phone speaker either. Cleared by an explicit play tap.
+    var pausedForAudioDisconnect by mutableStateOf(false)
 }
 
 // Nightwave Plaza as a foreground service (May, 2026-11-10): the radio
@@ -31,6 +41,7 @@ object RadioState {
 // stream soon after the app went to the background.
 class RadioService : Service() {
     private var player: MediaPlayer? = null
+    private var disconnectReceiverRegistered = false
 
     companion object {
         const val ACTION_PLAY = "com.arnoldsroom.radio.PLAY"
@@ -41,6 +52,77 @@ class RadioService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun stopForAudioDisconnect() {
+        if (!RadioState.playing && !RadioState.buffering) return
+        // Bluetooth/headphones went away (May, 2026-12-31):
+        // stop the stream rather than rerouting it to the phone
+        // speaker. She can press play again when she wants it.
+        RadioState.pausedForAudioDisconnect = true
+        stopStream()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private val noisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                stopForAudioDisconnect()
+            }
+        }
+    }
+
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+            val bluetoothTypes = setOf(
+                AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                AudioDeviceInfo.TYPE_BLE_HEADSET,
+                AudioDeviceInfo.TYPE_BLE_SPEAKER,
+                AudioDeviceInfo.TYPE_HEARING_AID
+            )
+            if (removedDevices.none { it.type in bluetoothTypes }) return
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            val bluetoothStillConnected = try {
+                audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                    ?.any { it.type in bluetoothTypes } == true
+            } catch (e: Exception) { false }
+            if (!bluetoothStillConnected) stopForAudioDisconnect()
+        }
+    }
+
+    private fun registerDisconnectGuards() {
+        if (disconnectReceiverRegistered) return
+        try {
+            ContextCompat.registerReceiver(
+                this,
+                noisyReceiver,
+                IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            disconnectReceiverRegistered = true
+        } catch (e: Exception) { }
+        try {
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            audioManager.registerAudioDeviceCallback(audioDeviceCallback, null)
+        } catch (e: Exception) { }
+    }
+
+    private fun unregisterDisconnectGuards() {
+        if (disconnectReceiverRegistered) {
+            try { unregisterReceiver(noisyReceiver) } catch (e: Exception) { }
+            disconnectReceiverRegistered = false
+        }
+        try {
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            audioManager.unregisterAudioDeviceCallback(audioDeviceCallback)
+        } catch (e: Exception) { }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        registerDisconnectGuards()
+    }
 
     private fun buildNotification(text: String): Notification {
         val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -75,6 +157,7 @@ class RadioService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        registerDisconnectGuards()
         when (intent?.action) {
             ACTION_STOP -> {
                 stopStream()
@@ -83,6 +166,7 @@ class RadioService : Service() {
                 return START_NOT_STICKY
             }
             else -> {
+                RadioState.pausedForAudioDisconnect = false
                 // PLAY (or a plain start): go foreground right away —
                 // Android requires it within seconds of the start call.
                 startForeground(NOTIF_ID, buildNotification("Connecting…"))
@@ -144,6 +228,7 @@ class RadioService : Service() {
 
     override fun onDestroy() {
         stopStream()
+        unregisterDisconnectGuards()
         super.onDestroy()
     }
 }

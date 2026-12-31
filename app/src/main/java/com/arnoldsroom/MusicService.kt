@@ -5,11 +5,15 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
@@ -18,6 +22,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -74,6 +79,11 @@ object MusicState {
     var eqLevelsDb by mutableStateOf(listOf(0, 0, 0, 0, 0))
     var volumeBoostDb by mutableStateOf(0)
     var audioEffectsReady by mutableStateOf(false)
+    // True only when playback was paused because Bluetooth /
+    // headphones disconnected. It also holds the room ambience
+    // quiet, so nothing else in the app jumps onto the phone
+    // speaker in a store. Cleared by an explicit play tap.
+    var pausedForAudioDisconnect by mutableStateOf(false)
     var sleepMinutes by mutableStateOf(0)
     val current: SongItem? get() = queue.getOrNull(index)
 }
@@ -94,6 +104,7 @@ class MusicService : Service() {
     private var equalizer: Equalizer? = null
     private var loudnessEnhancer: LoudnessEnhancer? = null
     private var effectsSessionId = 0
+    private var disconnectReceiverRegistered = false
 
     companion object {
         const val ACTION_PLAY_QUEUE = "com.arnoldsroom.music.PLAY_QUEUE"
@@ -119,6 +130,82 @@ class MusicService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun pauseForAudioDisconnect() {
+        val p = player ?: return
+        if (!p.isPlaying && !p.playWhenReady) return
+        // Bluetooth/headphones went away (May, 2026-12-31):
+        // pause here instead of letting Android reroute the song
+        // to the phone speaker at car volume. Nothing resumes
+        // until she presses play herself.
+        MusicState.pausedForAudioDisconnect = true
+        try { p.pause() } catch (e: Exception) { }
+        MusicState.playing = false
+        MusicState.wantsPlay = false
+        savePos()
+        updateSessionState()
+        postNotification()
+    }
+
+    private val noisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                pauseForAudioDisconnect()
+            }
+        }
+    }
+
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+            val bluetoothTypes = setOf(
+                AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                AudioDeviceInfo.TYPE_BLE_HEADSET,
+                AudioDeviceInfo.TYPE_BLE_SPEAKER,
+                AudioDeviceInfo.TYPE_HEARING_AID
+            )
+            if (removedDevices.none { it.type in bluetoothTypes }) return
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            val bluetoothStillConnected = try {
+                audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                    ?.any { it.type in bluetoothTypes } == true
+            } catch (e: Exception) { false }
+            if (!bluetoothStillConnected) pauseForAudioDisconnect()
+        }
+    }
+
+    private fun registerDisconnectGuards() {
+        if (disconnectReceiverRegistered) return
+        try {
+            ContextCompat.registerReceiver(
+                this,
+                noisyReceiver,
+                IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            disconnectReceiverRegistered = true
+        } catch (e: Exception) { }
+        try {
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            audioManager.registerAudioDeviceCallback(audioDeviceCallback, handler)
+        } catch (e: Exception) { }
+    }
+
+    private fun unregisterDisconnectGuards() {
+        if (disconnectReceiverRegistered) {
+            try { unregisterReceiver(noisyReceiver) } catch (e: Exception) { }
+            disconnectReceiverRegistered = false
+        }
+        try {
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            audioManager.unregisterAudioDeviceCallback(audioDeviceCallback)
+        } catch (e: Exception) { }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        registerDisconnectGuards()
+    }
 
     private fun prefs() = getSharedPreferences("arnolds_room", Context.MODE_PRIVATE)
 
@@ -378,7 +465,11 @@ class MusicService : Service() {
         val p = ExoPlayer.Builder(
             this,
             DefaultRenderersFactory(this).setEnableDecoderFallback(true)
-        ).build()
+        )
+            // Android's own guard: pause when Bluetooth/headphones
+            // disconnect instead of blasting from the speaker.
+            .setHandleAudioBecomingNoisy(true)
+            .build()
         p.setWakeMode(C.WAKE_MODE_LOCAL)
         p.setAudioAttributes(
             AudioAttributes.Builder()
@@ -448,14 +539,19 @@ class MusicService : Service() {
         if (session == null) {
             session = MediaSessionCompat(this, "ArnoldsRoomMusic").apply {
                 setCallback(object : MediaSessionCompat.Callback() {
-                    override fun onPlay() { this@MusicService.player?.play() }
+                    override fun onPlay() {
+                        MusicState.pausedForAudioDisconnect = false
+                        this@MusicService.player?.play()
+                    }
                     override fun onPause() { this@MusicService.player?.pause() }
                     override fun onSkipToNext() {
+                        MusicState.pausedForAudioDisconnect = false
                         val pl = this@MusicService.player ?: return
                         if (pl.hasNextMediaItem()) pl.seekToNextMediaItem()
                         pl.play()
                     }
                     override fun onSkipToPrevious() {
+                        MusicState.pausedForAudioDisconnect = false
                         val pl = this@MusicService.player ?: return
                         if (pl.currentPosition > 3000) pl.seekTo(0)
                         else if (pl.hasPreviousMediaItem()) pl.seekToPreviousMediaItem()
@@ -472,6 +568,7 @@ class MusicService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        registerDisconnectGuards()
         val action = intent?.action
         if (action == ACTION_STOP) {
             stopEverything()
@@ -482,6 +579,7 @@ class MusicService : Service() {
         try { startForeground(NOTIF_ID, buildNotification()) } catch (e: Exception) { }
         when (action) {
             ACTION_PLAY_QUEUE -> {
+                MusicState.pausedForAudioDisconnect = false
                 val q = MusicState.queue
                 if (q.isNotEmpty()) {
                     val p = ensurePlayer()
@@ -518,6 +616,7 @@ class MusicService : Service() {
                     // rebuild if needed and play from where it froze.
                     val live = ensureRestored()
                     if (live != null) {
+                        MusicState.pausedForAudioDisconnect = false
                         if (live.playbackState == Player.STATE_ENDED) live.seekTo(0)
                         live.play()
                         MusicState.wantsPlay = true
@@ -527,6 +626,7 @@ class MusicService : Service() {
             }
             ACTION_PAUSE -> { player?.pause(); savePos() }
             ACTION_NEXT -> {
+                MusicState.pausedForAudioDisconnect = false
                 val p = ensureRestored()
                 if (p != null) {
                     if (p.hasNextMediaItem()) p.seekToNextMediaItem()
@@ -534,6 +634,7 @@ class MusicService : Service() {
                 }
             }
             ACTION_PREV -> {
+                MusicState.pausedForAudioDisconnect = false
                 val p = ensureRestored()
                 if (p != null) {
                     // Standard music-player manners: more than a few
@@ -610,6 +711,7 @@ class MusicService : Service() {
         releaseAudioEffects()
         MusicState.playing = false
         MusicState.wantsPlay = false
+        MusicState.pausedForAudioDisconnect = false
         MusicState.hasMedia = false
         MusicState.queue = emptyList()
         MusicState.index = 0
@@ -620,6 +722,7 @@ class MusicService : Service() {
         try { session?.isActive = false } catch (e: Exception) { }
         try { session?.release() } catch (e: Exception) { }
         session = null
+        unregisterDisconnectGuards()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -647,6 +750,7 @@ class MusicService : Service() {
         MusicState.wantsPlay = false
         try { session?.release() } catch (e: Exception) { }
         session = null
+        unregisterDisconnectGuards()
         super.onDestroy()
     }
 }

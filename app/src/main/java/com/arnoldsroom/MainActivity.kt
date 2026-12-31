@@ -1200,6 +1200,12 @@ fun ArnoldsRoomApp() {
         )
     }
     fun setMusicOn(v: Boolean) {
+        if (v) {
+            // Turning the room music on by hand is an explicit
+            // choice, so it clears any Bluetooth-disconnect hold.
+            MusicState.pausedForAudioDisconnect = false
+            RadioState.pausedForAudioDisconnect = false
+        }
         musicOn = v
         prefs.edit().putBoolean("room_music_on", v).apply()
     }
@@ -1235,6 +1241,9 @@ fun ArnoldsRoomApp() {
     // ----- Room music: plays on the room screen, pauses on any tap / when the app is left -----
     var music by remember { mutableStateOf<MediaPlayer?>(null) }
     fun startMusic() {
+        // Never let the room ambience jump onto the phone
+        // speaker after Bluetooth/headphones disconnect.
+        if (MusicState.pausedForAudioDisconnect || RadioState.pausedForAudioDisconnect) return
         try {
             if (music == null) {
                 val songId = context.resources.getIdentifier("football_head", "raw", context.packageName)
@@ -1346,7 +1355,7 @@ fun ArnoldsRoomApp() {
                     // its stale copy kept restarting the room song
                     // over the playing radio every time she came
                     // back to the app.
-                    if (miniQueue == null && musicOn && doorGone && !RadioState.playing && !RadioState.buffering && !MusicState.playing && !MusicState.wantsPlay && screen !is Screen.Player && screen !is Screen.MusicPlayer) startMusic()
+                    if (miniQueue == null && musicOn && doorGone && !RadioState.playing && !RadioState.buffering && !MusicState.playing && !MusicState.wantsPlay && !MusicState.pausedForAudioDisconnect && !RadioState.pausedForAudioDisconnect && screen !is Screen.Player && screen !is Screen.MusicPlayer) startMusic()
                 }
                 Lifecycle.Event.ON_STOP -> { pauseMusic() }
                 else -> { }
@@ -1355,7 +1364,7 @@ fun ArnoldsRoomApp() {
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
-    LaunchedEffect(screen, musicOn, miniQueue, doorGone, radioActive, MusicState.playing, MusicState.wantsPlay) {
+    LaunchedEffect(screen, musicOn, miniQueue, doorGone, radioActive, MusicState.playing, MusicState.wantsPlay, MusicState.pausedForAudioDisconnect, RadioState.pausedForAudioDisconnect) {
         // The room song is the app's ambience (May, 2026-11-10): it
         // keeps playing while she browses — the libraries, shelves,
         // search, stats, settings — and only yields when something
@@ -1364,6 +1373,7 @@ fun ArnoldsRoomApp() {
         // screen stay quiet for whatever is loaded there). It still
         // waits until the doors have fully opened first.
         if (musicOn && miniQueue == null && doorGone && !radioActive && !MusicState.playing && !MusicState.wantsPlay &&
+            !MusicState.pausedForAudioDisconnect && !RadioState.pausedForAudioDisconnect &&
             screen !is Screen.Player && screen !is Screen.MusicPlayer
         ) {
             if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) startMusic()
@@ -1374,8 +1384,9 @@ fun ArnoldsRoomApp() {
     // couple of seconds and restart the song if anything stopped it
     // along the way, so it can never silently go missing from a
     // screen where it belongs.
-    LaunchedEffect(screen, musicOn, miniQueue, doorGone, radioActive, MusicState.playing, MusicState.wantsPlay) {
+    LaunchedEffect(screen, musicOn, miniQueue, doorGone, radioActive, MusicState.playing, MusicState.wantsPlay, MusicState.pausedForAudioDisconnect, RadioState.pausedForAudioDisconnect) {
         val wanted = musicOn && miniQueue == null && doorGone && !radioActive && !MusicState.playing && !MusicState.wantsPlay &&
+            !MusicState.pausedForAudioDisconnect && !RadioState.pausedForAudioDisconnect &&
             screen !is Screen.Player && screen !is Screen.MusicPlayer
         if (wanted) {
             while (true) {
@@ -1393,6 +1404,7 @@ fun ArnoldsRoomApp() {
                         val stillWanted = musicOn && miniQueue == null && doorGone &&
                             !RadioState.playing && !RadioState.buffering &&
                             !MusicState.playing && !MusicState.wantsPlay &&
+                            !MusicState.pausedForAudioDisconnect && !RadioState.pausedForAudioDisconnect &&
                             screen !is Screen.Player && screen !is Screen.MusicPlayer
                         var stillNeed = false
                         try { stillNeed = music?.isPlaying != true } catch (e: Exception) { }
@@ -4361,7 +4373,7 @@ fun PlayerScreen(
         ExoPlayer.Builder(
             context,
             DefaultRenderersFactory(context).setEnableDecoderFallback(true)
-        ).build().apply {
+        ).setHandleAudioBecomingNoisy(true).build().apply {
             val mediaItems = queue.map { MediaItem.fromUri(it.uri) }
             val startPos = queue.getOrNull(startIndex)?.let { prefs.getLong("pos_${it.id}", 0L) } ?: 0L
             val usable = queue.getOrNull(startIndex)?.let {
@@ -5389,7 +5401,7 @@ fun MiniPlayerBox(
         ExoPlayer.Builder(
             context,
             DefaultRenderersFactory(context).setEnableDecoderFallback(true)
-        ).build().apply {
+        ).setHandleAudioBecomingNoisy(true).build().apply {
             val items = queue.map { MediaItem.fromUri(it.uri) }
             val v = queue.getOrNull(startIndex)
             val startPos = v?.let { prefs.getLong("pos_${it.id}", 0L) } ?: 0L
