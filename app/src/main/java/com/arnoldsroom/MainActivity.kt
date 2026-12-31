@@ -48,6 +48,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.combinedClickable
@@ -92,6 +93,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -128,6 +130,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.Fullscreen
@@ -5958,6 +5962,224 @@ private fun SongRow(
     }
 }
 
+
+// Equalizer + volume boost (May, 2026-12-31): one panel she can
+// open from the music library or the full player, whether or not
+// a song is already playing. Settings are saved immediately; if
+// a song is loaded, the service applies them to the live player.
+private fun loadMusicAudioSettings(prefs: SharedPreferences) {
+    MusicState.eqEnabled = prefs.getBoolean("music_eq_enabled", true)
+    val levels = (prefs.getString("music_eq_levels_db", "0,0,0,0,0") ?: "0,0,0,0,0")
+        .split(",").mapNotNull { it.toIntOrNull() }
+    MusicState.eqLevelsDb = if (levels.size == 5) {
+        levels.map { it.coerceIn(-15, 15) }
+    } else {
+        listOf(0, 0, 0, 0, 0)
+    }
+    MusicState.volumeBoostDb = prefs.getInt("music_volume_boost_db", 0).coerceIn(0, 12)
+}
+
+private fun saveMusicAudioSettings(context: Context, prefs: SharedPreferences) {
+    prefs.edit()
+        .putBoolean("music_eq_enabled", MusicState.eqEnabled)
+        .putString("music_eq_levels_db", MusicState.eqLevelsDb.joinToString(","))
+        .putInt("music_volume_boost_db", MusicState.volumeBoostDb)
+        .apply()
+    if (MusicState.hasMedia) {
+        musicAction(context, MusicService.ACTION_SET_AUDIO_SETTINGS) {
+            putExtra(MusicService.EXTRA_BOOL, MusicState.eqEnabled)
+            putExtra(MusicService.EXTRA_STRING, MusicState.eqLevelsDb.joinToString(","))
+            putExtra(MusicService.EXTRA_INT, MusicState.volumeBoostDb)
+        }
+    }
+}
+
+@Composable
+private fun MusicEqDialog(
+    prefs: SharedPreferences,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    LaunchedEffect(Unit) { loadMusicAudioSettings(prefs) }
+    var eqEnabled by remember { mutableStateOf(prefs.getBoolean("music_eq_enabled", true)) }
+    var levels by remember {
+        val saved = (prefs.getString("music_eq_levels_db", "0,0,0,0,0") ?: "0,0,0,0,0")
+            .split(",").mapNotNull { it.toIntOrNull() }
+        mutableStateOf(if (saved.size == 5) saved.map { it.coerceIn(-15, 15) } else listOf(0, 0, 0, 0, 0))
+    }
+    var boostDb by remember { mutableStateOf(prefs.getInt("music_volume_boost_db", 0).coerceIn(0, 12)) }
+
+    fun applyNow() {
+        MusicState.eqEnabled = eqEnabled
+        MusicState.eqLevelsDb = levels
+        MusicState.volumeBoostDb = boostDb
+        saveMusicAudioSettings(context, prefs)
+    }
+
+    val bandLabels = listOf("60 Hz", "230 Hz", "910 Hz", "3.6 kHz", "14 kHz")
+    val bandNames = listOf("Bass", "Low mid", "Mid", "High mid", "Treble")
+    val presets = listOf(
+        "Flat" to listOf(0, 0, 0, 0, 0),
+        "Bass" to listOf(8, 5, 1, 0, 2),
+        "Vocal" to listOf(-2, 1, 6, 5, 2),
+        "Treble" to listOf(0, 0, 2, 6, 9),
+        "Rock" to listOf(7, 4, -1, 4, 7)
+    )
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = RoomCard,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.GraphicEq, null, tint = MusicAccent)
+                Spacer(Modifier.width(8.dp))
+                Text("Equalizer & boost", color = Color.White, fontWeight = FontWeight.Bold)
+            }
+        },
+        text = {
+            Column(
+                Modifier.heightIn(max = 580.dp).verticalScroll(rememberScrollState())
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Equalizer", color = Color.White, fontWeight = FontWeight.Bold)
+                        Text(
+                            if (eqEnabled) "On" else "Off — your slider settings are kept",
+                            color = RoomTextDim, fontSize = 12.5.sp
+                        )
+                    }
+                    Switch(
+                        checked = eqEnabled,
+                        onCheckedChange = {
+                            eqEnabled = it
+                            applyNow()
+                        }
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    presets.forEach { (name, preset) ->
+                        val selected = levels == preset
+                        Box(
+                            Modifier.clip(RoundedCornerShape(50))
+                                .background(if (selected) MusicAccent else Color(0xFF232A33))
+                                .border(
+                                    1.5.dp,
+                                    if (selected) Color(0xFF10131A) else Color(0xFF39424E),
+                                    RoundedCornerShape(50)
+                                )
+                                .clickable {
+                                    levels = preset
+                                    eqEnabled = true
+                                    applyNow()
+                                }
+                                .padding(horizontal = 12.dp, vertical = 7.dp)
+                        ) {
+                            Text(
+                                name,
+                                color = if (selected) Color(0xFF10131A) else RoomTextDim,
+                                fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                bandLabels.forEachIndexed { index, label ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.width(72.dp)) {
+                            Text(label, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                            Text(bandNames[index], color = RoomTextDim, fontSize = 11.sp, maxLines = 1)
+                        }
+                        Slider(
+                            value = levels[index].toFloat(),
+                            onValueChange = { value ->
+                                levels = levels.toMutableList().also {
+                                    it[index] = value.roundToInt().coerceIn(-15, 15)
+                                }
+                            },
+                            onValueChangeFinished = { applyNow() },
+                            valueRange = -15f..15f,
+                            steps = 29,
+                            enabled = eqEnabled,
+                            colors = SliderDefaults.colors(
+                                thumbColor = MusicAccent,
+                                activeTrackColor = MusicAccent,
+                                inactiveTrackColor = MusicAccent.copy(alpha = 0.3f),
+                                disabledThumbColor = RoomTextDim,
+                                disabledActiveTrackColor = RoomTextDim.copy(alpha = 0.5f),
+                                disabledInactiveTrackColor = RoomTextDim.copy(alpha = 0.25f)
+                            ),
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            if (levels[index] > 0) "+${levels[index]} dB" else "${levels[index]} dB",
+                            color = if (eqEnabled) MusicAccent else RoomTextDim,
+                            fontSize = 12.5.sp, fontWeight = FontWeight.Bold,
+                            modifier = Modifier.width(52.dp),
+                            textAlign = TextAlign.End, maxLines = 1
+                        )
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0xFF39424E)))
+                Spacer(Modifier.height(12.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Filled.VolumeUp, null, tint = Color(0xFFFF6EC7))
+                    Spacer(Modifier.width(8.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("Volume booster", color = Color.White, fontWeight = FontWeight.Bold)
+                        Text("Extra loudness beyond the normal maximum", color = RoomTextDim, fontSize = 12.5.sp)
+                    }
+                    Text(
+                        "+$boostDb dB",
+                        color = Color(0xFFFF6EC7), fontWeight = FontWeight.Bold, fontSize = 14.sp
+                    )
+                }
+                Slider(
+                    value = boostDb.toFloat(),
+                    onValueChange = { boostDb = it.roundToInt().coerceIn(0, 12) },
+                    onValueChangeFinished = { applyNow() },
+                    valueRange = 0f..12f,
+                    steps = 11,
+                    colors = SliderDefaults.colors(
+                        thumbColor = Color(0xFFFF6EC7),
+                        activeTrackColor = Color(0xFFFF6EC7),
+                        inactiveTrackColor = Color(0xFFFF6EC7).copy(alpha = 0.3f)
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(Modifier.fillMaxWidth()) {
+                    Text("Off", color = RoomTextDim, fontSize = 12.sp)
+                    Spacer(Modifier.weight(1f))
+                    Text("+12 dB", color = RoomTextDim, fontSize = 12.sp)
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "High boost and big EQ lifts can make some songs distort. If it starts sounding harsh, pull the boost or the highest sliders back a little.",
+                    color = RoomTextDim, fontSize = 12.5.sp
+                )
+                Spacer(Modifier.height(8.dp))
+                TextButton(onClick = {
+                    eqEnabled = true
+                    levels = listOf(0, 0, 0, 0, 0)
+                    boostDb = 0
+                    applyNow()
+                }) {
+                    Text("Reset EQ and boost", color = MusicAccent, fontWeight = FontWeight.Bold)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Done", color = MusicAccent, fontWeight = FontWeight.Bold)
+            }
+        }
+    )
+}
+
 @Composable
 fun MusicLibraryScreen(
     prefs: SharedPreferences,
@@ -5984,6 +6206,7 @@ fun MusicLibraryScreen(
     var showNewPlaylist by remember { mutableStateOf(false) }
     var pendingAdd by remember { mutableStateOf<SongItem?>(null) }
     var deleteAsk by remember { mutableStateOf<String?>(null) }
+    var showEq by remember { mutableStateOf(false) }
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         audioGranted = ok
     }
@@ -6026,6 +6249,9 @@ fun MusicLibraryScreen(
         stepBackOneLevel()
     }
 
+    if (showEq) {
+        MusicEqDialog(prefs = prefs, onDismiss = { showEq = false })
+    }
     if (addToSong != null) {
         val target = addToSong!!
         PlaylistChooserDialog(
@@ -6370,6 +6596,15 @@ fun MusicLibraryScreen(
                 Spacer(Modifier.width(6.dp))
                 Text("Shuffle all", fontWeight = FontWeight.Bold)
             }
+            Spacer(Modifier.weight(1f))
+                Button(
+                    onClick = { showEq = true },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A2138), contentColor = MusicAccent)
+                ) {
+                    Icon(Icons.Filled.GraphicEq, null, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("EQ & Boost", fontWeight = FontWeight.Bold, maxLines = 1)
+                }
         }
         Spacer(Modifier.height(8.dp))
         Row(
@@ -6618,6 +6853,10 @@ fun MusicPlayerScreen(
     val markTickSnapshot = markTick
     var showAddTo by remember { mutableStateOf(false) }
     var showNewList by remember { mutableStateOf(false) }
+    var showEq by remember { mutableStateOf(false) }
+    if (showEq) {
+        MusicEqDialog(prefs = prefs, onDismiss = { showEq = false })
+    }
     if (showAddTo && song != null) {
         PlaylistChooserDialog(
             prefs = prefs,
@@ -6893,7 +7132,12 @@ fun MusicPlayerScreen(
             TextButton(onClick = { showAddTo = true }) {
                 Icon(Icons.Filled.PlaylistAdd, null, tint = Color(0xFFFF6EC7), modifier = Modifier.size(17.dp))
                 Spacer(Modifier.width(5.dp))
-                Text("Add to playlist", color = Color(0xFFFF6EC7), fontWeight = FontWeight.Bold)
+                Text("Add to playlist", color = Color(0xFFFF6EC7), fontWeight = FontWeight.Bold, maxLines = 1)
+            }
+            TextButton(onClick = { showEq = true }) {
+                Icon(Icons.Filled.GraphicEq, null, tint = MusicAccent, modifier = Modifier.size(17.dp))
+                Spacer(Modifier.width(5.dp))
+                Text("EQ & Boost", color = MusicAccent, fontWeight = FontWeight.Bold, maxLines = 1)
             }
         }
         val hasMarks = (prefs.getString("mmarks_${song.id}", "") ?: "").isNotBlank()

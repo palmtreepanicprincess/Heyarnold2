@@ -10,6 +10,9 @@ import android.content.Intent
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
+import android.media.AudioManager
+import android.media.audiofx.Equalizer
+import android.media.audiofx.LoudnessEnhancer
 import android.os.Looper
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -24,6 +27,8 @@ import androidx.media3.exoplayer.ExoPlayer
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
+import kotlin.math.abs
+import kotlin.math.ln
 
 // One song from the phone's own music library (MediaStore).
 data class SongItem(
@@ -61,6 +66,14 @@ object MusicState {
     var shuffle by mutableStateOf(false)
     var repeatMode by mutableStateOf(0) // 0 = off, 1 = all, 2 = one
     var speed by mutableStateOf(1f)
+    // Five-band equalizer (60 Hz, 230 Hz, 910 Hz, 3.6 kHz,
+    // 14 kHz) plus a separate loudness/volume boost. Levels are
+    // whole decibels; the service maps them onto however many
+    // bands the phone's audio hardware actually provides.
+    var eqEnabled by mutableStateOf(true)
+    var eqLevelsDb by mutableStateOf(listOf(0, 0, 0, 0, 0))
+    var volumeBoostDb by mutableStateOf(0)
+    var audioEffectsReady by mutableStateOf(false)
     var sleepMinutes by mutableStateOf(0)
     val current: SongItem? get() = queue.getOrNull(index)
 }
@@ -78,6 +91,9 @@ class MusicService : Service() {
     private var sleepRunnable: Runnable? = null
     private var tickCount = 0
     private var lastSongId = -1L
+    private var equalizer: Equalizer? = null
+    private var loudnessEnhancer: LoudnessEnhancer? = null
+    private var effectsSessionId = 0
 
     companion object {
         const val ACTION_PLAY_QUEUE = "com.arnoldsroom.music.PLAY_QUEUE"
@@ -90,12 +106,14 @@ class MusicService : Service() {
         const val ACTION_SET_REPEAT = "com.arnoldsroom.music.SET_REPEAT"
         const val ACTION_SET_SPEED = "com.arnoldsroom.music.SET_SPEED"
         const val ACTION_SET_SLEEP = "com.arnoldsroom.music.SET_SLEEP"
+        const val ACTION_SET_AUDIO_SETTINGS = "com.arnoldsroom.music.SET_AUDIO_SETTINGS"
         const val ACTION_STOP = "com.arnoldsroom.music.STOP"
         const val EXTRA_INDEX = "index"
         const val EXTRA_POS = "pos"
         const val EXTRA_BOOL = "bool"
         const val EXTRA_INT = "int"
         const val EXTRA_FLOAT = "float"
+        const val EXTRA_STRING = "string"
         private const val CHANNEL_ID = "music_player"
         private const val NOTIF_ID = 43
     }
@@ -103,6 +121,83 @@ class MusicService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun prefs() = getSharedPreferences("arnolds_room", Context.MODE_PRIVATE)
+
+    private fun loadAudioSettings() {
+        val p = prefs()
+        MusicState.eqEnabled = p.getBoolean("music_eq_enabled", true)
+        val levels = (p.getString("music_eq_levels_db", "0,0,0,0,0") ?: "0,0,0,0,0")
+            .split(",").mapNotNull { it.toIntOrNull() }
+        MusicState.eqLevelsDb = if (levels.size == 5) {
+            levels.map { it.coerceIn(-15, 15) }
+        } else {
+            listOf(0, 0, 0, 0, 0)
+        }
+        MusicState.volumeBoostDb = p.getInt("music_volume_boost_db", 0).coerceIn(0, 12)
+    }
+
+    private fun saveAudioSettings() {
+        prefs().edit()
+            .putBoolean("music_eq_enabled", MusicState.eqEnabled)
+            .putString("music_eq_levels_db", MusicState.eqLevelsDb.joinToString(","))
+            .putInt("music_volume_boost_db", MusicState.volumeBoostDb)
+            .apply()
+    }
+
+    private fun releaseAudioEffects() {
+        try { equalizer?.release() } catch (e: Exception) { }
+        try { loudnessEnhancer?.release() } catch (e: Exception) { }
+        equalizer = null
+        loudnessEnhancer = null
+        effectsSessionId = 0
+        MusicState.audioEffectsReady = false
+    }
+
+    private fun applyAudioEffects() {
+        try {
+            equalizer?.let { eq ->
+                eq.enabled = MusicState.eqEnabled
+                if (MusicState.eqEnabled) {
+                    val range = eq.bandLevelRange
+                    val minLevel = range.getOrNull(0)?.toInt() ?: -1500
+                    val maxLevel = range.getOrNull(1)?.toInt() ?: 1500
+                    // The UI always offers the same five bands.
+                    // Map each hardware band to the nearest one
+                    // (by pitch ratio), so this still works on a
+                    // phone whose equalizer has more or fewer.
+                    val targetsMilliHz = listOf(60_000, 230_000, 910_000, 3_600_000, 14_000_000)
+                    for (band in 0 until eq.numberOfBands.toInt()) {
+                        val center = eq.getCenterFreq(band.toShort()).coerceAtLeast(1)
+                        val targetIndex = targetsMilliHz.indices.minByOrNull { i ->
+                            abs(ln(center.toDouble() / targetsMilliHz[i].toDouble()))
+                        } ?: 0
+                        val levelDb = MusicState.eqLevelsDb.getOrElse(targetIndex) { 0 }
+                        val levelMilliBel = (levelDb * 100).coerceIn(minLevel, maxLevel)
+                        eq.setBandLevel(band.toShort(), levelMilliBel.toShort())
+                    }
+                }
+            }
+            loudnessEnhancer?.let { boost ->
+                boost.setTargetGain(MusicState.volumeBoostDb.coerceIn(0, 12) * 100)
+                boost.enabled = MusicState.volumeBoostDb > 0
+            }
+            MusicState.audioEffectsReady = equalizer != null || loudnessEnhancer != null
+        } catch (e: Exception) {
+            MusicState.audioEffectsReady = false
+        }
+    }
+
+    private fun attachAudioEffects(sessionId: Int) {
+        if (sessionId <= 0) return
+        if (sessionId == effectsSessionId && (equalizer != null || loudnessEnhancer != null)) {
+            applyAudioEffects()
+            return
+        }
+        releaseAudioEffects()
+        effectsSessionId = sessionId
+        try { equalizer = Equalizer(0, sessionId) } catch (e: Exception) { equalizer = null }
+        try { loudnessEnhancer = LoudnessEnhancer(sessionId) } catch (e: Exception) { loudnessEnhancer = null }
+        applyAudioEffects()
+    }
 
     // Freeze fix (May, 2026-12-13): leave the app with a song
     // paused for a while and Android may kill this service (and
@@ -278,6 +373,7 @@ class MusicService : Service() {
     }
 
     private fun ensurePlayer(): ExoPlayer {
+        loadAudioSettings()
         player?.let { return it }
         val p = ExoPlayer.Builder(
             this,
@@ -291,7 +387,21 @@ class MusicService : Service() {
                 .build(),
             true
         )
+        // Give the player its own audio session up front so the
+        // equalizer and volume boost can attach to this music
+        // only, not to every sound the phone makes.
+        try {
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val sessionId = audioManager.generateAudioSessionId()
+            if (sessionId > 0) {
+                p.audioSessionId = sessionId
+                attachAudioEffects(sessionId)
+            }
+        } catch (e: Exception) { }
         p.addListener(object : Player.Listener {
+            override fun onAudioSessionIdChanged(audioSessionId: Int) {
+                attachAudioEffects(audioSessionId)
+            }
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 val cur = player ?: return
                 MusicState.index = cur.currentMediaItemIndex
@@ -460,6 +570,18 @@ class MusicService : Service() {
                 MusicState.speed = f
                 player?.setPlaybackSpeed(f)
             }
+            ACTION_SET_AUDIO_SETTINGS -> {
+                MusicState.eqEnabled = intent.getBooleanExtra(EXTRA_BOOL, MusicState.eqEnabled)
+                val levels = (intent.getStringExtra(EXTRA_STRING) ?: "")
+                    .split(",").mapNotNull { it.toIntOrNull() }
+                if (levels.size == 5) {
+                    MusicState.eqLevelsDb = levels.map { it.coerceIn(-15, 15) }
+                }
+                MusicState.volumeBoostDb = intent.getIntExtra(EXTRA_INT, MusicState.volumeBoostDb)
+                    .coerceIn(0, 12)
+                saveAudioSettings()
+                applyAudioEffects()
+            }
             ACTION_SET_SLEEP -> {
                 val mins = intent.getIntExtra(EXTRA_INT, 0)
                 MusicState.sleepMinutes = mins
@@ -485,6 +607,7 @@ class MusicService : Service() {
         try { player?.stop() } catch (e: Exception) { }
         try { player?.release() } catch (e: Exception) { }
         player = null
+        releaseAudioEffects()
         MusicState.playing = false
         MusicState.wantsPlay = false
         MusicState.hasMedia = false
@@ -516,6 +639,7 @@ class MusicService : Service() {
         handler.removeCallbacks(ticker)
         try { player?.release() } catch (e: Exception) { }
         player = null
+        releaseAudioEffects()
         // Keep MusicState's song/queue: the screen may still be
         // showing it when she returns, and the next play tap
         // rebuilds the player from the saved spot (2026-12-13).
